@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "__MSG_nombre__",
-  "version": "0.6.0",
+  "name": "voice-translator-YT-subtitles",
+  "version": "1.1.0",
   "description": "__MSG_descripcion__",
   "minimum_chrome_version": "111",
   "permissions": [
@@ -15,7 +15,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "__MSG_nombre__",
+    "default_title": "voice-translator-YT-subtitles",
     "default_icon": {
       "16": "icons/16.png",
       "32": "icons/32.png"
@@ -37,6 +37,8 @@
         "https://www.youtube.com/*"
       ],
       "js": [
+        "textos.js",
+        "plataforma.js",
         "core.js",
         "content.js"
       ],

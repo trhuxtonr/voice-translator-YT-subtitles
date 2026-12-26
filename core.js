@@ -1,13 +1,46 @@
-// Lógica pura (sin DOM): subtítulos -> frases con tiempos, voces y velocidad.
+// Lógica pura, sin página ni navegador: subtítulos -> frases con tiempos, elección de voz y velocidad.
 const DoblajeCore = (() => {
-  const i18n = typeof chrome !== 'undefined' && chrome.i18n;
-  const texto = (k) => (i18n && i18n.getMessage(k)) || k;
-  const POR_DEFECTO = {
-    idioma: i18n && !/^(es|gl|ca|eu)/i.test(i18n.getUILanguage()) ? 'en' : 'es', // idioma al que se dobla
-    genero: 'mujer', voz: '', vozHombre: '', vozEn: '', vozHombreEn: '',
-    velocidad: 1.1, maxima: 1.8, original: 15, volumenVoz: 100, ocultar: false, siempreEs: false,
-    ralentizar: false, ritmos: {} }; // ritmos: lo rápido que habla cada voz, aprendido con el uso
+  // ---------- idiomas ----------
+  const IDIOMAS = {
+    es: { nombre: 'Español', region: 'es-ES', preferidas: /m[óo]nica|jorge/i, prueba: 'Hola, así sonará el doblaje de tus vídeos.' },
+    en: { nombre: 'English', region: 'en-US', otra: 'en-GB', preferidas: /samantha|ava|zoe|daniel|evan|nathan|tom\b|alex/i, prueba: 'Hello, this is how your dubbed videos will sound.' },
+    fr: { nombre: 'Français', region: 'fr-FR', preferidas: /thomas|aur[ée]lie|audrey|marie/i, prueba: 'Bonjour, voici la voix qui doublera vos vidéos.' },
+    de: { nombre: 'Deutsch', region: 'de-DE', preferidas: /anna|petra|markus|yannick|viktor/i, prueba: 'Hallo, so werden deine Videos klingen.' },
+    it: { nombre: 'Italiano', region: 'it-IT', preferidas: /alice|federica|emma|luca/i, prueba: 'Ciao, ecco come suonerà il doppiaggio dei tuoi video.' },
+    ru: { nombre: 'Русский', region: 'ru-RU', preferidas: /milena|katya|yuri|милена|катя|юрий/i, prueba: 'Привет, так будет звучать озвучка ваших видео.' }
+  };
+  const codigos = Object.keys(IDIOMAS);
+  const esIdioma = (codigo, idioma) => new RegExp('^' + idioma + '([-_]|$)', 'i').test(codigo || '');
+  // Ajuste donde se guarda la voz elegida: voz, vozHombre, vozEn, vozHombreEn, vozFr…
+  const claveVoz = ({ genero, idioma }) => (genero === 'hombre' ? 'vozHombre' : 'voz') +
+    (idioma === 'es' ? '' : idioma[0].toUpperCase() + idioma[1]);
 
+  // ---------- ajustes ----------
+  const porDefecto = (menu) => ({
+    idioma: menu,                                      // idioma al que se dobla
+    genero: 'mujer',                                   // mujer u hombre
+    ...Object.fromEntries(codigos.flatMap((idioma) => ['mujer', 'hombre'].map((genero) => [claveVoz({ genero, idioma }), '']))), // '' = la mejor que haya
+    velocidad: 1.1, maxima: 1.3, original: 15, volumenVoz: 100,
+    ralentizar: false, ocultar: true, siempreEs: true,
+    ritmos: {}                                         // lo rápido que habla cada voz, aprendido con el uso
+  });
+  const RANGOS = { velocidad: [0.7, 1.6, 0.05], maxima: [1, 2.5, 0.05], original: [0, 100, 5], volumenVoz: [10, 100, 5] };
+  const OPCIONES = { idioma: codigos, genero: ['mujer', 'hombre'] };
+
+  // Ajustes guardados + los de fábrica en lo que falte o no valga
+  function validar(guardado, menu) {
+    const res = porDefecto(menu);
+    for (const k in res) {
+      const v = guardado ? guardado[k] : undefined;
+      if (v === undefined || v === null || typeof v !== typeof res[k]) continue;
+      if (OPCIONES[k] && !OPCIONES[k].includes(v)) continue;
+      if (RANGOS[k] && !(v >= RANGOS[k][0] && v <= RANGOS[k][1])) continue;
+      res[k] = v;
+    }
+    return res;
+  }
+
+  // ---------- subtítulos -> frases ----------
   const limpiar = (t) => t
     .replace(/[\u200b\ufeff]/g, '')
     .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')   // [Música], (aplausos)
@@ -16,165 +49,118 @@ const DoblajeCore = (() => {
     .replace(/^\s*[-–—]\s+/, '')
     .trim();
 
-  // json3 de YouTube -> lista de palabras con inicio y fin en segundos
+  // json3 de YouTube -> palabras con su inicio y su fin, en segundos
   function palabras(json) {
     const lineas = (json.events || [])
       .filter((e) => e.segs && !e.aAppend)
       .map((e) => ({
         ini: (e.tStartMs || 0) / 1000,
-        dur: (e.dDurationMs || 0) / 1000,
+        dur: (e.dDurationMs || 3000) / 1000,
         texto: limpiar(e.segs.map((s) => s.utf8 || '').join(''))
       }))
       .filter((l) => l.texto)
       .sort((a, b) => a.ini - b.ini);
-    const res = [];
-    lineas.forEach((l, i) => {
+    return lineas.flatMap((l, i) => {
       const sig = lineas[i + 1];
-      let fin = l.ini + (l.dur || 3);
-      if (sig && sig.ini > l.ini) fin = Math.min(fin, sig.ini); // los automáticos se solapan
-      const total = l.texto.length;
+      // Las líneas de los subtítulos automáticos se solapan: cada una acaba donde empieza la siguiente
+      const dur = sig && sig.ini > l.ini ? Math.min(l.dur, sig.ini - l.ini) : l.dur;
+      const porLetra = dur / l.texto.length;
       let pos = 0;
-      for (const p of l.texto.split(' ')) {
-        const a = l.ini + (fin - l.ini) * (pos / total);
-        pos += p.length;
-        res.push({ p, ini: a, fin: l.ini + (fin - l.ini) * (pos / total) });
-        pos += 1;
-      }
+      return l.texto.split(' ').map((p) => {
+        const ini = l.ini + pos * porLetra, fin = ini + p.length * porLetra;
+        pos += p.length + 1;
+        return { p, ini, fin };
+      });
     });
-    return res;
   }
 
-  const ABREV = /^(sr|sra|srta|dr|dra|ud|uds|etc|ej|núm|pág|vs|mr|mrs|ms)\.$/i;
+  const ABREVIATURA = /^(sr|sra|srta|dr|dra|ud|uds|etc|ej|núm|pág|vs|mr|mrs|ms|mm|mme|mlle|bzw|usw|nr|ca|z\.b|d\.h|u\.a|prof|sig|sigg|ecc|dott|г|ул|т\.е|т\.д)\.$/i;
+  const PAUSA = 0.7, CORTA = 12, LARGA = 90, TOPE = 160; // segundos; caracteres
 
-  function frases(json) {
+  function frases(json, idioma) {
     const res = [];
-    let act = null;
-    const cerrar = () => { if (act && /[\p{L}\p{N}]/u.test(act.texto)) res.push(act); act = null; };
+    let f = null;
+    const cerrar = () => { if (f && /[\p{L}\p{N}]/u.test(f.texto)) res.push(f); f = null; };
     for (const w of palabras(json)) {
-      if (act && w.ini - act.fin > 0.7) cerrar();
-      if (!act) act = { ini: w.ini, fin: w.fin, texto: w.p };
-      else { act.texto += ' ' + w.p; act.fin = w.fin; }
-      const n = act.texto.length;
-      const final = /[.!?…]["»”']?$/.test(w.p) && !ABREV.test(w.p);
-      if ((final && n >= 12) || (/[,;:]$/.test(w.p) && n > 90) || n > 160) cerrar();
+      if (f && w.ini - f.fin > PAUSA) cerrar();
+      f = f ? { ini: f.ini, fin: w.fin, texto: f.texto + ' ' + w.p } : { ini: w.ini, fin: w.fin, texto: w.p };
+      const n = f.texto.length;
+      const punto = /[.!?…]["»”“']?$/.test(w.p) && !ABREVIATURA.test(w.p) &&
+        !(idioma === 'de' && /^\d{1,2}\.$/.test(w.p)); // «am 3. Oktober»
+      if ((punto && n >= CORTA) || (/[,;:]$/.test(w.p) && n > LARGA) || n > TOPE) cerrar();
     }
     cerrar();
     return res;
   }
 
-  // Frase por la que seguir tras un salto o una pausa
+  // Frase por la que seguir tras un salto o una pausa: la próxima, o la actual si va por la primera mitad
   function indiceEn(lista, t) {
-    for (let i = 0; i < lista.length; i++) {
-      const f = lista[i];
-      if (f.ini >= t - 0.3) return i;
-      if (t < f.fin && (t - f.ini) / (f.fin - f.ini) < 0.5) return i;
-    }
-    return lista.length;
+    const i = lista.findIndex((f) => f.ini >= t - 0.3 || t < (f.ini + f.fin) / 2);
+    return i < 0 ? lista.length : i;
   }
 
-  // Ritmo = caracteres por segundo de la voz a velocidad 1
-  const RITMO = 15;
-  const claveRitmo = (voz) => (voz ? voz.voiceURI + '|' + voz.name : '');
+  // ---------- velocidad ----------
+  const RITMO = 15;          // caracteres por segundo a velocidad 1, hasta conocer la voz
+  const FRENO_MINIMO = 0.8;  // lo más que se ralentiza el vídeo
   const limitarRitmo = (r) => Math.min(30, Math.max(8, r));
-  const ritmoDe = (ritmos, voz) => {
-    const r = ritmos && ritmos[claveRitmo(voz)];
+  const claveRitmo = (voz) => (voz ? voz.voiceURI + '|' + voz.name : '');
+  function ritmoDe(ritmos, voz) {
+    const r = ritmos[claveRitmo(voz)];
     return Number.isFinite(r) ? limitarRitmo(r) : RITMO;
-  };
-
-  // Si ni a la velocidad máxima cabe la frase, cuánto frenar el vídeo (1 = nada)
-  const FRENO_MINIMO = 0.8;
-  function frenoPara(texto, hueco, cps, maxima) {
-    if (hueco <= 0.2) return FRENO_MINIMO;
-    const sobra = texto.length / cps / maxima / hueco;
-    return sobra <= 1.03 ? 1 : Math.max(FRENO_MINIMO, 1 / sobra);
   }
 
-  function velocidadPara(texto, hueco, cps, base, maxima) {
-    const necesaria = hueco > 0.2 ? texto.length / cps / hueco : Infinity;
-    return Math.max(base, Math.min(Math.max(base, maxima), necesaria));
+  // Velocidad de la voz y del vídeo para que la frase quepa en su hueco (segundos)
+  function encajar(texto, hueco, ritmo, aj) {
+    const dura = texto.length / ritmo, maxima = Math.max(aj.velocidad, aj.maxima);
+    const h = Math.max(hueco, 0.2);
+    const voz = Math.min(maxima, Math.max(aj.velocidad, dura / h));
+    const sobra = dura / voz / h;
+    const video = aj.ralentizar && sobra > 1.03 ? Math.max(FRENO_MINIMO, 1 / sobra) : 1;
+    return { voz, video };
   }
 
-  const HOMBRES = /^(jorge|juan|diego|carlos|eddy|reed|rocko|grandpa|alex|daniel|fred|tom|aaron|arthur|gordon|rishi|oliver|nathan|evan|lee|ralph|albert|junior)\b/i;
-  const MUJERES = /^(m[óo]nica|marisol|paulina|ang[ée]lica|isabela|soledad|francisca|jimena|flo|sandy|shelley|grandma|samantha|ava|allison|susan|zoe|karen|moira|tessa|kate|serena|fiona|kathy|victoria|martha|catherine|nicky|joelle|noelle|stephanie|matilda|isha)\b/i;
+  // ---------- voces ----------
+  // Nombres de las voces de macOS, para saber cuáles son de hombre y cuáles de mujer
+  const HOMBRES = /^(jorge|juan|diego|carlos|eddy|reed|rocko|grandpa|alex|daniel|fred|tom|aaron|arthur|gordon|rishi|oliver|nathan|evan|lee|ralph|albert|junior|thomas|jacques|nicolas|markus|yannick|viktor|martin|luca|yuri|юрий)(?![\p{L}])/iu;
+  const MUJERES = /^(m[óo]nica|marisol|paulina|ang[ée]lica|isabela|soledad|francisca|jimena|flo|sandy|shelley|grandma|samantha|ava|allison|susan|zoe|karen|moira|tessa|kate|serena|fiona|kathy|victoria|martha|catherine|nicky|joelle|noelle|stephanie|matilda|isha|am[ée]lie|aur[ée]lie|audrey|marie|chantal|anna|petra|helena|alice|federica|emma|paola|milena|katya|милена|катя)(?![\p{L}])/iu;
   // Voces de broma de macOS
   const BROMA = /^(bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|deranged|hysterical|pipe organ)\b/i;
-  const PREFERIDAS = { es: /m[óo]nica|jorge/i, en: /samantha|ava|zoe|daniel|evan|nathan|tom\b|alex/i };
-  const REGION = { es: /es[-_]ES/i, en: /en[-_](US|GB)/i };
-  // Las voces que no conocemos salen en las dos listas
+  // Las que no conocemos salen en las dos listas
   const encaja = (v, genero) => !BROMA.test(v.name) && !(genero === 'hombre' ? MUJERES : HOMBRES).test(v.name);
-  const esIdioma = (codigo, idioma) => new RegExp('^' + idioma + '([-_]|$)', 'i').test(codigo || '');
 
-  // Dos voces pueden llamarse igual (Mónica y Mónica mejorada): se numeran.
-  function etiquetarVoces(voces, genero, idioma) {
+  const MEJORADA = /enhanced|mejorad|am[ée]lior|optimis|verbessert|erweitert|migliorat|ottimizzat|улучшен/i;
+  function peso(v, idioma) { // menos es mejor
+    const s = v.name + v.voiceURI, l = IDIOMAS[idioma], region = v.lang.replace('_', '-');
+    return (region === l.region || region === l.otra ? 0 : 10) + (l.preferidas.test(s) ? 0 : 3) + (v.localService === false ? 20 : 0) +
+      (/premium/i.test(s) ? 0 : MEJORADA.test(s) ? 1 : 2);
+  }
+
+  // Voces para la lista, la mejor primero. Dos pueden llamarse igual (Mónica y Mónica mejorada): se numeran
+  function listarVoces(voces, genero, idioma, mejorada = 'enhanced') {
     const vistas = {};
     return voces.filter((v) => esIdioma(v.lang, idioma)).map((v) => {
-      const base = v.voiceURI + '|' + v.name;
-      const n = (vistas[base] = (vistas[base] || 0) + 1);
-      const extra = /premium/i.test(v.voiceURI) && !/premium/i.test(v.name) ? ' · premium'
-        : /enhanced/i.test(v.voiceURI) && !/mejorad|enhanced/i.test(v.name) ? ' · ' + texto('mejorada') : '';
-      return { id: base + '|' + n, voz: v, texto: v.name + extra + (n > 1 ? ` (${n})` : '') + ' — ' + v.lang };
-    }).filter((e) => encaja(e.voz, genero)).sort((a, b) => peso(a, idioma) - peso(b, idioma));
-  }
-  const peso = (e, idioma) => {
-    const s = e.voz.name + e.voz.voiceURI;
-    return (REGION[idioma].test(e.voz.lang) ? 0 : 10) + (PREFERIDAS[idioma].test(s) ? 0 : 3) +
-      (/premium/i.test(s) ? 0 : /enhanced|mejorad/i.test(s) ? 1 : 2);
-  };
-  // Ajuste donde se guarda cada voz
-  const claveVoz = (genero, idioma) => (genero === 'hombre' ? 'vozHombre' : 'voz') + (idioma === 'en' ? 'En' : '');
-  const elegirVoz = (voces, aj) => {
-    const id = aj[claveVoz(aj.genero, aj.idioma)];
-    const l = etiquetarVoces(voces, aj.genero, aj.idioma);
-    return (l.find((x) => x.id === id) || l[0] || {}).voz || null;
-  };
-
-  // ---------- tono de la voz del vídeo ----------
-  // Tono fundamental (Hz) de un trozo de audio, o 0 si no hay voz clara (método YIN)
-  function tono(x, fs) {
-    const min = Math.floor(fs / 320), max = Math.ceil(fs / 70), n = x.length - max;
-    let e = 0;
-    for (let i = 0; i < x.length; i++) e += x[i] * x[i];
-    if (Math.sqrt(e / x.length) < 0.0008) return 0;
-    const d = new Float32Array(max + 1);
-    let suma = 0;
-    for (let k = 1; k <= max; k++) {
-      let s = 0;
-      for (let i = 0; i < n; i++) { const r = x[i] - x[i + k]; s += r * r; }
-      suma += s;
-      d[k] = suma ? s * k / suma : 1;
-    }
-    for (let k = min; k < max; k++) {
-      if (d[k] < 0.18) {
-        while (k + 1 < max && d[k + 1] < d[k]) k++;
-        return fs / k;
-      }
-    }
-    return 0;
+      const base = claveRitmo(v), n = (vistas[base] = (vistas[base] || 0) + 1);
+      const calidad = /premium/i.test(v.voiceURI) && !/premium/i.test(v.name) ? ' · premium'
+        : /enhanced/i.test(v.voiceURI) && !MEJORADA.test(v.name) ? ' · ' + mejorada : '';
+      return { id: base + '|' + n, voz: v, texto: v.name + calidad + (n > 1 ? ` (${n})` : '') + ' — ' + v.lang };
+    }).filter((e) => encaja(e.voz, genero)).sort((a, b) => peso(a.voz, idioma) - peso(b.voz, idioma));
   }
 
-  // Decide con varios tonos. Devuelve null si hay pocos o están en la zona dudosa.
-  const FRONTERA = 153;
-  function generoDe(tonos, minimo = 6) {
-    if (tonos.length < minimo) return null;
-    const o = [...tonos].sort((a, b) => a - b), mediana = o[o.length >> 1];
-    const agudos = tonos.filter((f) => f > FRONTERA).length / tonos.length;
-    if (mediana > FRONTERA + 5 && agudos >= 0.65) return 'mujer';
-    if (mediana < FRONTERA - 5 && agudos <= 0.35) return 'hombre';
-    return null;
+  function elegida(voces, aj, mejorada) {
+    const lista = listarVoces(voces, aj.genero, aj.idioma, mejorada);
+    return { lista, actual: lista.find((x) => x.id === aj[claveVoz(aj)]) || lista[0] || null };
   }
 
-  // Para pasar de hombre a mujer hace falta más: un hombre que enfatiza sube el tono,
-  // pero entre medias vuelve a bajar; una mujer casi nunca baja tanto.
-  function cambiaDeVoz(tonos, ultimo, agotado) {
-    const g = generoDe(tonos);
-    if (g !== 'mujer' || ultimo !== 'hombre') return g;
-    const o = [...tonos].sort((a, b) => a - b);
-    const mediana = o[o.length >> 1], suelo = o[Math.floor(o.length * 0.2)];
-    if (mediana > 180 && suelo > 155) return g;
-    // Con música hay pocas medidas: si ya no se puede esperar más, valen las que haya
-    return (agotado || tonos.length >= 11) && suelo > 142 ? g : null;
+  // Frase lista para leer con los ajustes actuales
+  function locucion(texto, voces, aj, velocidad) {
+    const { actual } = elegida(voces, aj), u = new SpeechSynthesisUtterance(texto);
+    if (actual) u.voice = actual.voz;
+    u.lang = actual ? actual.voz.lang : IDIOMAS[aj.idioma].region;
+    u.rate = velocidad;
+    u.volume = aj.volumenVoz / 100;
+    return u;
   }
 
-  return { claveRitmo, limitarRitmo, ritmoDe, frenoPara, texto, esIdioma, claveVoz, tono, generoDe, cambiaDeVoz, POR_DEFECTO, frases, indiceEn, velocidadPara, etiquetarVoces, elegirVoz };
+  return { IDIOMAS, codigos, porDefecto, validar, RANGOS, frases, indiceEn, encajar, limitarRitmo, claveRitmo, ritmoDe, esIdioma, claveVoz, elegida, locucion };
 })();
 if (typeof module !== 'undefined') module.exports = DoblajeCore;

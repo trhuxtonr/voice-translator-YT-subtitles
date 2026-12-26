@@ -1,124 +1,123 @@
-// Corre en la propia página: escucha los subtítulos que descarga el reproductor
+// Corre en la propia página de YouTube: recoge los subtítulos que descarga el reproductor
 // y le pide la pista en el idioma elegido (o su traducción automática).
 (() => {
-  const M = 'doblaje-yt';
-  const urls = {};
-  let previa = null, turno = 0;
-  const enviar = (tipo, datos) => window.postMessage({ marca: M, de: 'pagina', tipo, ...datos }, location.origin);
-  const esSubs = (u) => typeof u === 'string' && u.includes('/api/timedtext');
+  const MARCA = 'doblaje-yt';
+  const NOMBRES = { es: 'Español', en: 'English', fr: 'Français', de: 'Deutsch', it: 'Italiano', ru: 'Русский' };
+  const REGIONES = { es: 'es-ES', en: 'en-US', fr: 'fr-FR', de: 'de-DE', it: 'it-IT', ru: 'ru-RU' };
+  const direcciones = new Map(); // vídeo -> última dirección de subtítulos que funcionó
+  let anterior = null;           // pista que tenías antes de doblar
+  let turno = 0;                 // cada petición nueva anula la que estuviera en marcha
 
-  function capturado(url, cuerpo) {
+  const avisar = (tipo, datos) => window.postMessage({ marca: MARCA, de: 'pagina', tipo, ...datos }, location.origin);
+  const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
+  const reproductor = () => document.getElementById('movie_player');
+  const esIdioma = (codigo, idioma) => new RegExp('^' + idioma + '(-|$)', 'i').test(codigo || '');
+
+  // ---------- recoger subtítulos ----------
+  const esDeSubtitulos = (url) => url.includes('/api/timedtext');
+  function recoger(url, cuerpo) {
     try {
-      if (!cuerpo) return;
-      const u = new URL(url, location.href);
-      const video = u.searchParams.get('v');
+      const u = new URL(url, location.href), video = u.searchParams.get('v');
       const json = typeof cuerpo === 'string' ? JSON.parse(cuerpo) : cuerpo;
-      if (!json || !json.events) return;
-      urls[video] = u.href;
-      enviar('subs', { video, idioma: u.searchParams.get('tlang') || u.searchParams.get('lang') || '', json });
-    } catch { /* otro formato: se ignora */ }
+      if (!video || !json || !json.events) return;
+      direcciones.set(video, u.href);
+      avisar('subtitulos', { video, idioma: u.searchParams.get('tlang') || u.searchParams.get('lang') || '', json });
+    } catch { /* vacío o en otro formato: no sirve */ }
   }
 
   const abrir = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (metodo, url, ...resto) {
     const u = String(url);
-    if (esSubs(u)) {
+    if (esDeSubtitulos(u)) {
       this.addEventListener('load', () => {
-        try {
-          capturado(u, this.responseType === '' || this.responseType === 'text' ? this.responseText
-            : this.responseType === 'json' ? this.response
-            : this.responseType === 'arraybuffer' ? new TextDecoder().decode(this.response) : null);
-        } catch { /* nada */ }
+        const r = this.response;
+        recoger(u, r instanceof ArrayBuffer ? new TextDecoder().decode(r) : r);
       });
     }
     return abrir.call(this, metodo, url, ...resto);
   };
-  const fetchOriginal = window.fetch;
-  window.fetch = function (rec, ...resto) {
-    const p = fetchOriginal.call(this, rec, ...resto);
-    const u = rec instanceof Request ? rec.url : String(rec);
-    if (esSubs(u)) p.then((r) => r.clone().text()).then((t) => capturado(u, t)).catch(() => {});
-    return p;
+  const pedir = window.fetch;
+  window.fetch = function (recurso, ...resto) {
+    const respuesta = pedir.call(this, recurso, ...resto);
+    const u = recurso instanceof Request ? recurso.url : String(recurso);
+    if (esDeSubtitulos(u)) respuesta.then((r) => r.clone().text()).then((t) => recoger(u, t)).catch(() => {});
+    return respuesta;
   };
 
-  const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
-  const jugador = () => document.getElementById('movie_player');
-  const NOMBRES = { es: 'Español', en: 'English' };
-  const es = (codigo, idioma) => new RegExp('^' + idioma + '(-|$)', 'i').test(codigo || '');
-
-  function elegir(pistas, idioma) {
-    const manual = (p) => p.kind !== 'asr';
-    const propias = pistas.filter((p) => es(p.languageCode, idioma));
-    const directa = propias.find((p) => manual(p) && /^(es|es-ES|en|en-US)$/i.test(p.languageCode)) ||
-      propias.find(manual) || propias[0];
+  // ---------- elegir pista ----------
+  // Mejor subtítulos escritos a mano que automáticos, y mejor una pista propia que una traducción
+  function elegirPista(pistas, idioma) {
+    const aMano = (p) => p.kind !== 'asr';
+    const propias = pistas.filter((p) => esIdioma(p.languageCode, idioma));
+    const directa = propias.find((p) => aMano(p) && [idioma, REGIONES[idioma]].includes(p.languageCode)) ||
+      propias.find(aMano) || propias[0];
     if (directa) return directa;
-    const asr = pistas.find((p) => p.kind === 'asr');
-    const origen = (asr && pistas.find((p) => manual(p) && p.languageCode === asr.languageCode)) ||
-      pistas.find((p) => manual(p) && /^en/i.test(p.languageCode)) || asr || pistas[0];
+    const auto = pistas.find((p) => p.kind === 'asr'); // dice en qué idioma se habla
+    const origen = (auto && pistas.find((p) => aMano(p) && p.languageCode === auto.languageCode)) ||
+      pistas.find((p) => aMano(p) && /^en/i.test(p.languageCode)) || auto || pistas[0];
     return { ...origen, translationLanguage: { languageCode: idioma, languageName: NOMBRES[idioma] } };
   }
+  const pistaActual = () => reproductor().getOption('captions', 'track') || {};
+  const ponerPista = (p) => reproductor().setOption('captions', 'track', p);
 
-  const yaEsta = (idioma) => {
-    const p = jugador().getOption('captions', 'track') || {};
-    return es(p.translationLanguage ? p.translationLanguage.languageCode : p.languageCode, idioma);
-  };
-
-  // soloVer: solo cambia los subtítulos en pantalla, sin doblaje
-  async function cargar(video, idioma, soloVer) {
-    const mio = ++turno;
-    const vigente = () => mio === turno;
-    let pistas = [];
+  // Pistas del vídeo cuando el reproductor esté listo. null = no tiene subtítulos
+  async function esperarPistas(video, vigente) {
     for (let i = 0; i < 40 && vigente(); i++) {
-      const j = jugador();
       try {
-        const r = j.getPlayerResponse && j.getPlayerResponse();
-        const listo = r && r.videoDetails && r.videoDetails.videoId === video;
-        if (listo && !(r.captions && r.captions.playerCaptionsTracklistRenderer)) {
-          enviar('sin-subs', { video });
-          return;
-        }
-        if (listo) {
+        const j = reproductor(), r = j.getPlayerResponse();
+        if (r.videoDetails.videoId === video) {
+          if (!r.captions || !r.captions.playerCaptionsTracklistRenderer) return null;
           j.loadModule('captions');
-          pistas = j.getOption('captions', 'tracklist', { includeAsr: true }) || [];
-          if (pistas.length) break;
+          const pistas = j.getOption('captions', 'tracklist', { includeAsr: true }) || [];
+          if (pistas.length) return pistas;
         }
-      } catch { /* el reproductor aún no está listo */ }
+      } catch { /* aún no está listo */ }
       await esperar(250);
     }
-    if (!vigente()) return;
-    if (!pistas.length) { enviar('sin-subs', { video }); return; }
-    const j = jugador();
-    if (soloVer) {
-      // YouTube a veces vuelve a poner el inglés al terminar de cargar: se repasa
-      for (const ms of [0, 1200, 2000]) {
-        await esperar(ms);
-        if (!vigente()) return;
-        try { if (!yaEsta(idioma)) j.setOption('captions', 'track', elegir(pistas, idioma)); } catch { /* nada */ }
-      }
-      return;
-    }
-    if (!previa) { try { previa = j.getOption('captions', 'track') || {}; } catch { previa = {}; } }
-    const pista = elegir(pistas, idioma);
-    try { j.setOption('captions', 'track', pista); } catch { /* plan B abajo */ }
-
-    // Plan B: reutilizar la dirección que ya usó el reproductor pidiendo el otro idioma
-    await esperar(4000);
-    if (!vigente() || !urls[video]) return;
-    const u = new URL(urls[video]);
-    if (es(u.searchParams.get('tlang') || u.searchParams.get('lang'), idioma)) return;
-    u.searchParams.set('tlang', idioma);
-    u.searchParams.set('fmt', 'json3');
-    try { await window.fetch(u.href); } catch { /* sin suerte */ }
+    return null;
   }
 
-  window.addEventListener('message', (e) => {
-    if (e.source !== window || !e.data || e.data.marca !== M || e.data.de !== 'extension') return;
-    if (e.data.tipo === 'cargar') cargar(String(e.data.video), e.data.idioma === 'en' ? 'en' : 'es', !!e.data.soloVer);
-    if (e.data.tipo === 'restaurar') {
-      turno++;
-      const seguir = e.data.mantener && previa && previa.languageCode;
-      try { if (previa && !seguir) jugador().setOption('captions', 'track', previa.languageCode ? previa : {}); } catch { /* nada */ }
-      previa = null;
+  // Solo cambia los subtítulos en pantalla. YouTube a veces vuelve a poner los suyos al terminar de cargar: se repasa
+  async function traducir(pista, idioma, vigente) {
+    for (const ms of [0, 1200, 2000]) {
+      await esperar(ms);
+      if (!vigente()) return;
+      try {
+        const a = pistaActual();
+        if (!esIdioma(a.translationLanguage ? a.translationLanguage.languageCode : a.languageCode, idioma)) ponerPista(pista);
+      } catch { /* nada */ }
     }
+  }
+
+  async function cargar(video, idioma, soloVer) {
+    const mio = ++turno, vigente = () => mio === turno;
+    const pistas = await esperarPistas(video, vigente);
+    if (!vigente()) return;
+    if (!pistas) { if (!soloVer) avisar('sin-subtitulos', { video }); return; }
+    const pista = elegirPista(pistas, idioma);
+    if (soloVer) { traducir(pista, idioma, vigente); return; }
+    try { anterior = anterior || pistaActual(); ponerPista(pista); } catch { /* queda el plan B */ }
+
+    // Plan B: repetir la petición del reproductor pidiendo el otro idioma
+    await esperar(4000);
+    if (!vigente() || !direcciones.has(video)) return;
+    const u = new URL(direcciones.get(video));
+    if (esIdioma(u.searchParams.get('tlang') || u.searchParams.get('lang'), idioma)) return;
+    u.searchParams.set('tlang', idioma);
+    u.searchParams.set('fmt', 'json3');
+    window.fetch(u.href).catch(() => {});
+  }
+
+  function restaurar(mantener) {
+    turno++;
+    const conservar = mantener && anterior && anterior.languageCode; // «siempre en tu idioma» con CC encendido
+    try { if (anterior && !conservar) ponerPista(anterior.languageCode ? anterior : {}); } catch { /* nada */ }
+    anterior = null;
+  }
+
+  window.addEventListener('message', ({ source, data: d }) => {
+    if (source !== window || !d || d.marca !== MARCA || d.de !== 'doblaje') return;
+    if (d.tipo === 'cargar') cargar(String(d.video), Object.hasOwn(NOMBRES, d.idioma) ? d.idioma : 'en', !!d.soloVer);
+    if (d.tipo === 'restaurar') restaurar(!!d.mantener);
   });
 })();
