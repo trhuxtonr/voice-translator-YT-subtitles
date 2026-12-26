@@ -1,6 +1,6 @@
 # voice-translator-YT-subtitles
 
-[Español](README.md) · **English**
+[Español](README.md) · **English** · [Français](README.fr.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Русский](README.ru.md)
 
 A Brave and Chrome extension for macOS that **reads YouTube subtitles aloud, translated into your language,** using the system voices. It dubs into Spanish, English, French, German, Italian and Russian. You choose a female or male voice, and it lowers the original audio while dubbing.
 
